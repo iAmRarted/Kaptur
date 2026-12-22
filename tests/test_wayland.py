@@ -3,6 +3,7 @@ import importlib.util
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -71,6 +72,48 @@ class FrozenTest(unittest.TestCase):
         data, row = pix.get_pixels(), pix.get_rowstride()
         self.assertEqual(data[10 * row + 10 * 4 + 3], 255)
         self.assertEqual(data[90 * row + 90 * 4 + 3], 0)
+
+
+def pixel(pix, x, y):
+    i = y * pix.get_rowstride() + x * pix.get_n_channels()
+    return tuple(pix.get_pixels()[i:i + 3])
+
+
+class NotesTest(unittest.TestCase):
+    def test_size_label_matches_capture(self):
+        f = frozen()
+        for rect in ((0, 0, 333, 77), (1948, 0, 200, 100), (2100, 5, 31, 9), (-100, -50, 300, 150)):
+            self.assertEqual(f.pixels(f.clip(rect))[:2], size(f.crop(rect)))
+
+    def test_note_lands_in_place_at_monitor_scale(self):
+        note = kaptur.Note("rect", "#FFFFFF", [(120, 120), (160, 160)])
+        pix = frozen().crop((100, 100, 100, 100), None, [note])
+        self.assertEqual(size(pix), (125, 125))
+        self.assertEqual(pixel(pix, 25, 50), (255, 255, 255))
+        self.assertEqual(pixel(pix, 50, 50), (0, 0, 255))
+
+    def test_every_tool_draws(self):
+        for _tip, tool, _icon in kaptur.TOOLS:
+            tile = frozen().mosaic((2050, 15, 32, 32)) if tool == "pixel" else None
+            note = kaptur.Note(tool, "#FFFFFF", [(2050, 15), (2082, 47)], "ñ", tile)
+            f = frozen()
+            self.assertNotEqual(f.crop((2048, 0, 100, 100), None, [note]).get_pixels(),
+                                f.crop((2048, 0, 100, 100)).get_pixels(), tool)
+
+    def test_pixelate_hides_the_original(self):
+        f = frozen()
+        rect = (2048, 10, 40, 40)  # contiene el píxel verde de (10, 20)
+        note = kaptur.Note("pixel", "#000000", [(2048, 10), (2088, 50)], "", f.mosaic(rect))
+        pix = f.crop(rect, None, [note])
+        self.assertLess(max(pixel(pix, x, y)[1] for x in range(40) for y in range(40)), 10)
+
+
+class QrTest(unittest.TestCase):
+    def test_any_encoding(self):
+        for raw in ("Año ñandú".encode(), "Año ñandú".encode("latin-1")):
+            done = mock.Mock(stdout=raw + b"\n")
+            with mock.patch.object(kaptur.subprocess, "run", return_value=done):
+                self.assertEqual(kaptur.read_qr("x.png"), "Año ñandú")
 
 
 class ColorTest(unittest.TestCase):

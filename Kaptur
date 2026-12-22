@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 # Barra de captura estilo Windows 11 para XFCE y KDE/Wayland (Super+Shift+S)
 #   Kaptur            -> abre la barra
-#   Kaptur --notify … -> (interno) notificación con acciones
-import gi, collections, colorsys, concurrent.futures, gc, json, os, sys, subprocess, time, configparser
+#   Kaptur --notify | --text | --pin … -> (interno) notificación, leer texto, fijar en pantalla
+import gi, collections, colorsys, concurrent.futures, gc, json, math, os, re, sys, subprocess
+import tempfile, time, configparser
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
@@ -14,7 +15,9 @@ SHOT = "xfce4-screenshooter"
 SELF = os.path.abspath(__file__)
 MODES = (("Área", "region", "crop"), ("Ventana", "window", "window"),
          ("Pantalla completa", "full", "maximize"))
-WAYLAND_MODES = MODES + (("Forma libre", "free", "free"), ("Gotero: copiar un color", "color", "pipette"))
+WAYLAND_MODES = (("Área (R repite la última)", "region", "crop"),) + MODES[1:] + (
+    ("Forma libre", "free", "free"), ("Copiar texto o QR", "text", "scan"),
+    ("Gotero: copiar un color", "color", "pipette"))
 DIM = 0.45  # opacidad de la capa oscura
 
 # Iconos Feather (los mismos de react-icons/fi), en SVG incrustado.
@@ -28,19 +31,42 @@ ICONS = {
     "save": '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
     "folder": '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
     "settings": '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+    "scan": '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6"/>',
+    "video": '<polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>',
+    "clock": '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    "edit": '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>',
+    "arrow": '<line x1="5" y1="19" x2="19" y2="5"/><polyline points="9 5 19 5 19 15"/>',
+    "square": '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>',
+    "pen": '<path d="M3 17c3-8 6-12 8-10s-4 9-1 10 5-6 7-6 1 4 4 4"/>',
+    "type": '<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/>',
+    "pixel": '<rect x="3" y="3" width="18" height="18"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>',
+    "undo": '<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>',
+    "pin": '<path d="M12 16v6M9 3h6l-1 6 4 5v2H6v-2l4-5z"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
     "x": '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
 }
 
 
-def icon(name, color="#eeeeee", size=18):
-    """Gtk.Image con un icono Feather dibujado desde SVG (sin emojis)."""
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 24 24" '
-           'fill="none" stroke="%s" stroke-width="2" stroke-linecap="round" '
-           'stroke-linejoin="round">%s</svg>' % (size, size, color, ICONS[name]))
-    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-    loader.write(svg.encode())
-    loader.close()
-    return Gtk.Image.new_from_pixbuf(loader.get_pixbuf())
+def icon(name, color="#eeeeee", size=20):
+    """Gtk.Image con un icono Feather, o un círculo si `name` es un color «#RRGGBB».
+    Se dibuja a la escala real del monitor, para que salga nítido."""
+    body = ICONS.get(name) or ('<circle cx="12" cy="12" r="9" fill="%s" stroke="#8a8a8a" '
+                               'stroke-width="1"/>' % name)
+    img = Gtk.Image()
+
+    def paint(*_):
+        scale = img.get_scale_factor()
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 24 24" '
+               'fill="none" stroke="%s" stroke-width="1.8" stroke-linecap="round" '
+               'stroke-linejoin="round">%s</svg>' % (size * scale, size * scale, color, body))
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.write(svg.encode())
+        loader.close()
+        img.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(loader.get_pixbuf(), scale, None))
+
+    img.connect("notify::scale-factor", paint)
+    paint()
+    return img
 
 
 def set_icon(button, name, color="#eeeeee", label=None):
@@ -79,6 +105,15 @@ def color_text(rgb, fmt):
         return "rgb(%d, %d, %d)" % rgb
     h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in rgb))
     return "hsl(%d, %d%%, %d%%)" % (round(h * 360) % 360, round(s * 100), round(l * 100))
+
+
+def hex_rgb(text):
+    return tuple(int(text[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def bbox(points):
+    xs, ys = [q[0] for q in points], [q[1] for q in points]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
 
 
 def overlap(a, b):
@@ -128,16 +163,28 @@ class Frozen:
         b, g, r = s.surface.get_data()[i:i + 3]
         return s, col, row, (r, g, b)
 
-    def crop(self, rect, points=None):
-        """Recorte a la resolución real del monitor más nítido que toque.
-        Con `points`, solo lo de dentro del trazo; el resto queda transparente."""
+    def clip(self, rect):
+        """La parte de `rect` que cae dentro del escritorio."""
         bx, by, bw, bh = self.bounds()
         x, y = max(rect[0], bx), max(rect[1], by)
-        w = min(rect[0] + rect[2], bx + bw) - x
-        h = min(rect[1] + rect[3], by + bh) - y
-        shots = [s for s in self.shots if overlap((x, y, w, h), s[:4])]
-        f = max((s.scale for s in shots), default=1)
-        pw, ph = max(1, round(w * f)), max(1, round(h * f))
+        return (x, y, min(rect[0] + rect[2], bx + bw) - x, min(rect[1] + rect[3], by + bh) - y)
+
+    def pixels(self, rect):
+        """(ancho, alto, escala) que tendrá el recorte de `rect`."""
+        f = max((s.scale for s in self.shots if overlap(rect, s[:4])), default=1)
+        return max(1, round(rect[2] * f)), max(1, round(rect[3] * f)), f
+
+    def mosaic(self, rect):
+        """`rect` reducido a un píxel por bloque, para pixelarlo al ampliarlo."""
+        w, h = max(1, round(rect[2] / BLOCK)), max(1, round(rect[3] / BLOCK))
+        return pixbuf_surface(self.crop(rect).scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR), w, h)
+
+    def crop(self, rect, points=None, notes=()):
+        """Recorte a la resolución real del monitor más nítido que toque.
+        Con `points`, solo lo de dentro del trazo; el resto queda transparente."""
+        x, y, w, h = rect = self.clip(rect)
+        shots = [s for s in self.shots if overlap(rect, s[:4])]
+        pw, ph, f = self.pixels(rect)
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32 if points else cairo.FORMAT_RGB24, pw, ph)
         cr = cairo.Context(surf)
         if points:
@@ -154,7 +201,61 @@ class Frozen:
             cr.rectangle(0, 0, s.surface.get_width(), s.surface.get_height())
             cr.fill()
             cr.restore()
+        cr.scale(f, f)
+        cr.translate(-x, -y)
+        for note in notes:
+            draw_note(cr, note)
         return Gdk.pixbuf_get_from_surface(surf, 0, 0, pw, ph)
+
+
+# Una anotación, en coordenadas lógicas del escritorio. tile: mosaico ya calculado (pixelar).
+Note = collections.namedtuple("Note", "tool color points text tile", defaults=("", None))
+TOOLS = (("Flecha", "arrow", "arrow"), ("Recuadro", "rect", "square"), ("Rotulador", "pen", "pen"),
+         ("Texto", "text", "type"), ("Pixelar", "pixel", "pixel"))
+NOTE_COLORS = ("#E81224", "#FFB900", "#16C60C", "#0078D7", "#000000", "#FFFFFF")
+BLOCK = 16  # lado de cada bloque al pixelar
+
+
+def draw_note(cr, n):
+    (x0, y0), (x1, y1) = n.points[0], n.points[-1]
+    cr.save()
+    cr.new_path()
+    cr.set_source_rgb(*(v / 255 for v in hex_rgb(n.color)))
+    cr.set_line_width(4)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    if n.tool == "pen":
+        for q in n.points:
+            cr.line_to(*q)
+    elif n.tool == "arrow":
+        angle = math.atan2(y1 - y0, x1 - x0)
+        cr.move_to(x0, y0)
+        cr.line_to(x1, y1)
+        for side in (-0.5, 0.5):
+            cr.move_to(x1, y1)
+            cr.line_to(x1 - 18 * math.cos(angle + side), y1 - 18 * math.sin(angle + side))
+    elif n.tool == "text":
+        cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(22)
+        cr.move_to(x0, y0)
+        cr.show_text(n.text)
+    else:
+        x, y, w, h = norm_rect(x0, y0, x1, y1)
+        cr.rectangle(x, y, w, h)
+        if n.tile:
+            cr.set_antialias(cairo.ANTIALIAS_NONE)  # que el borde no deje ver lo de debajo
+            cr.clip()
+            cr.translate(x, y)
+            cr.scale(w / n.tile.get_width(), h / n.tile.get_height())
+            cr.set_source_surface(n.tile, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
+            cr.get_source().set_extend(cairo.EXTEND_PAD)
+            cr.paint()
+        elif n.tool == "pixel":  # mientras se arrastra, solo el contorno
+            cr.set_source_rgb(1, 1, 1)
+            cr.set_line_width(1)
+    cr.stroke()
+    cr.restore()
 
 
 KWIN_JS = """
@@ -166,12 +267,24 @@ var ws = workspace.stackingOrder.filter(function (w) {
 var sc = workspace.screens.map(function (s) {
     var g = s.geometry; return [g.x, g.y, g.width, g.height, s.devicePixelRatio, s.name]; });
 var c = workspace.cursorPos;
-callDBus("%s", "/Kaptur", "net.local.Kaptur", "Layout", JSON.stringify([sc, ws, [c.x, c.y]]));
+var out = [sc, ws, [c.x, c.y]];
+"""
+# Wayland no deja que una aplicación se ponga encima ni elija su sitio; KWin sí.
+PIN_JS = """
+var out = false;
+workspace.stackingOrder.forEach(function (w) {
+    if (w.pid !== %d) return;
+    w.keepAbove = true;
+    w.skipTaskbar = true;
+    w.noBorder = true;
+    w.frameGeometry = {x: %d, y: %d, width: %d, height: %d};
+    out = true;
+});
 """
 
 
-def kwin_layout():
-    """(monitores, ventanas, cursor) según KWin; Wayland no deja preguntarlo de otra forma."""
+def kwin_eval(js):
+    """Ejecuta `js` dentro de KWin y devuelve su variable `out`, o None si no se puede."""
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     loop, got = GLib.MainLoop(), []
 
@@ -181,12 +294,14 @@ def kwin_layout():
         loop.quit()
 
     node = Gio.DBusNodeInfo.new_for_xml(
-        '<node><interface name="net.local.Kaptur"><method name="Layout">'
+        '<node><interface name="net.local.Kaptur"><method name="Result">'
         '<arg type="s" direction="in"/></method></interface></node>')
     reg = bus.register_object("/Kaptur", node.interfaces[0], on_call, None, None)
-    path, name = os.path.join(CACHE, "layout.js"), "kaptur-%d" % os.getpid()
+    name = "kaptur-%d" % os.getpid()
+    path = os.path.join(CACHE, name + ".js")
     with open(path, "w") as f:
-        f.write(KWIN_JS % bus.get_unique_name())
+        f.write(js + 'callDBus("%s", "/Kaptur", "net.local.Kaptur", "Result", JSON.stringify(out));'
+                % bus.get_unique_name())
 
     def kwin(obj, iface, method, args=None):
         return bus.call_sync("org.kde.KWin", obj, "org.kde.kwin." + iface, method, args,
@@ -201,10 +316,17 @@ def kwin_layout():
                 GLib.source_remove(timer)
         kwin("/Scripting", "Scripting", "unloadScript", GLib.Variant("(s)", (name,)))
     except GLib.Error as e:
-        print("Kaptur: KWin no da la lista de ventanas:", e.message, file=sys.stderr)
+        print("Kaptur: KWin no ejecuta el script:", e.message, file=sys.stderr)
     bus.unregister_object(reg)
+    os.remove(path)
+    return got[0] if got else None
+
+
+def kwin_layout():
+    """(monitores, ventanas, cursor) según KWin; Wayland no deja preguntarlo de otra forma."""
+    got = kwin_eval(KWIN_JS)
     if got:
-        return [tuple(v) for v in got[0][0]], [tuple(v) for v in got[0][1]], tuple(got[0][2])
+        return [tuple(v) for v in got[0]], [tuple(v) for v in got[1]], tuple(got[2])
     disp = Gdk.Display.get_default()  # sin KWin: monitores de GDK y ninguna ventana
     mons = [disp.get_monitor(i) for i in range(disp.get_n_monitors())]
     return [(m.get_geometry().x, m.get_geometry().y, m.get_geometry().width,
@@ -332,6 +454,14 @@ class Config:
             self.monitor = int(g("monitor", "-1"))
         except ValueError:
             self.monitor = -1
+        self.annotate = self._b(g("annotate", "0"))
+        try:  # última área: x y ancho alto
+            self.last = tuple(float(v) for v in g("last", "").split())
+        except ValueError:
+            self.last = ()
+        if len(self.last) != 4:
+            self.last = ()
+        self.colors = re.findall(r"#[0-9A-F]{6}\b", g("colors", ""))[:8]
 
     @staticmethod
     def _b(v):
@@ -342,7 +472,9 @@ class Config:
             "mode": self.mode, "to_clip": int(self.to_clip), "to_file": int(self.to_file),
             "folder": self.folder, "pattern": self.pattern, "fmt": self.fmt,
             "quality": str(self.quality), "pointer": int(self.pointer),
-            "notify": int(self.notify), "monitor": str(self.monitor), "color": self.color}
+            "notify": int(self.notify), "monitor": str(self.monitor), "color": self.color,
+            "annotate": int(self.annotate), "last": " ".join(map(str, self.last)),
+            "colors": " ".join(self.colors)}
         os.makedirs(os.path.dirname(CONF), exist_ok=True)
         with open(CONF, "w") as f:
             self.cp.write(f)
@@ -434,36 +566,25 @@ def deliver(cfg, pix):
 
 
 # ───────────────────── notificación con acciones ─────────────────────
-def notify_main(image, folder, clip):
-    """Proceso hijo: muestra la notificación y atiende sus botones."""
+def notify(icon_name, summary, body, actions=()):
+    """Muestra una notificación. Con botones, espera y devuelve el pulsado (o None)."""
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     N = "org.freedesktop.Notifications"
-    actions = ["open", "Abrir"]
-    if folder:
-        actions += ["folder", "Abrir carpeta"]
-    actions += ["copy", "Copiar"]
-    summary = "Captura guardada" if folder else "Captura copiada al portapapeles"
-    body = image if folder else "Pulsa Copiar para volver a copiarla"
     nid = bus.call_sync(
         N, "/org/freedesktop/Notifications", N, "Notify",
         GLib.Variant("(susssasa{sv}i)",
-                     ("Kaptur", 0, image, summary, body, actions, {}, -1)),
+                     ("Kaptur", 0, icon_name, summary, body, list(actions), {}, -1)),
         GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
-    loop = GLib.MainLoop()
+    if not actions:
+        return None
+    loop, got = GLib.MainLoop(), []
 
     def on_signal(_c, _s, _p, _i, name, params):
         args = params.unpack()
         if args[0] != nid:
             return
         if name == "ActionInvoked":
-            act = args[1]
-            opener = "xdg-open" if is_wayland() else "exo-open"
-            if act == "open":
-                subprocess.Popen([opener, image])
-            elif act == "folder":
-                subprocess.Popen([opener, folder])
-            elif act == "copy":
-                copy_png_to_clipboard(os.path.join(CACHE, "last.png"))
+            got.append(args[1])
             loop.quit()
         elif name == "NotificationClosed":
             loop.quit()
@@ -472,6 +593,127 @@ def notify_main(image, folder, clip):
                          Gio.DBusSignalFlags.NONE, on_signal)
     GLib.timeout_add_seconds(20, loop.quit)
     loop.run()
+    return got[0] if got else None
+
+
+def notify_main(image, folder, rect):
+    """Proceso hijo: muestra la notificación y atiende sus botones."""
+    actions = ["open", "Abrir"]
+    if folder:
+        actions += ["folder", "Abrir carpeta"]
+    actions += ["copy", "Copiar"]
+    if rect:
+        actions += ["pin", "Fijar"]
+    act = notify(image, "Captura guardada" if folder else "Captura copiada al portapapeles",
+                 image if folder else "Pulsa Copiar para volver a copiarla", actions)
+    opener = "xdg-open" if is_wayland() else "exo-open"
+    last = os.path.join(CACHE, "last.png")
+    if act == "open":
+        subprocess.Popen([opener, image])
+    elif act == "folder":
+        subprocess.Popen([opener, folder])
+    elif act == "copy":
+        copy_png_to_clipboard(last)
+    elif act == "pin":
+        pin_main(last, rect)
+
+
+def spawn(*args):
+    """Lanza otro Kaptur que sigue vivo por su cuenta."""
+    subprocess.Popen([sys.executable, SELF, *args], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def read_qr(png):
+    # binary: si no, ZBar adivina la codificación y convierte las tildes en chino
+    out = subprocess.run(["zbarimg", "-q", "--raw", "-Sdisable", "-Sqrcode.enable",
+                          "-Sqrcode.binary", "-Stest-inverted", png], capture_output=True).stdout
+    try:
+        return out.decode().strip()
+    except UnicodeDecodeError:
+        return out.decode("latin-1").strip()
+
+
+def read_text(png):
+    pix = GdkPixbuf.Pixbuf.new_from_file(png)
+    w, h = pix.get_width(), pix.get_height()
+    f = max(1, min(3, (3e7 / (w * h)) ** 0.5))  # Tesseract falla con la letra pequeña de pantalla
+    pix.scale_simple(round(w * f), round(h * f), GdkPixbuf.InterpType.BILINEAR).savev(png, "png", [], [])
+    text = ""
+    for psm in ("3", "6"):  # el 3 entiende columnas, pero a veces no ve una palabra suelta
+        res = subprocess.run(["tesseract", png, "stdout", "-l", "spa+eng", "--psm", psm],
+                             capture_output=True, text=True)
+        if res.returncode:
+            raise RuntimeError(res.stderr.strip())
+        text = text or res.stdout.strip()
+        if text:
+            break
+    return text
+
+
+def text_main(png):
+    """Proceso hijo: copia el QR o el texto de la imagen y la borra."""
+    try:
+        qr = read_qr(png)
+        text = qr or read_text(png)
+    except FileNotFoundError as e:
+        notify("dialog-error", "Falta %s" % e.filename, "Vuelve a ejecutar el instalador de Kaptur.")
+        return
+    except RuntimeError as e:
+        notify("dialog-error", "No se ha podido leer el texto", GLib.markup_escape_text(str(e)[:200]))
+        return
+    finally:
+        os.remove(png)
+    if not text:
+        notify("dialog-information", "No se ha encontrado texto", "Prueba con una zona más grande.")
+        return
+    subprocess.run(["wl-copy"], input=text, text=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    if Config().notify:
+        link = re.fullmatch(r"https?://\S+", qr)
+        act = notify("edit-copy", "QR copiado" if qr else "Texto copiado",
+                     GLib.markup_escape_text(text[:200]), ("open", "Abrir enlace") if link else ())
+        if act == "open":
+            subprocess.Popen(["xdg-open", qr])
+
+
+def pin_main(png, rect):
+    """Proceso hijo: deja la imagen flotando encima de todo, en su sitio original."""
+    x, y, w, h = (round(float(v)) for v in rect.split())
+    w, h = max(1, w), max(1, h)
+    pix = GdkPixbuf.Pixbuf.new_from_file(png)
+    win = Gtk.Window(title="Captura fijada")
+    win.set_decorated(False)
+    win.set_resizable(False)
+    win.set_app_paintable(True)
+    win.set_visual(win.get_screen().get_rgba_visual() or win.get_visual())
+    win.set_size_request(w, h)
+    win.set_tooltip_text("Arrastra para mover. Doble clic, clic derecho o Esc para cerrar.")
+    win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON1_MOTION_MASK)
+
+    def on_draw(_w, cr):
+        cr.scale(w / pix.get_width(), h / pix.get_height())
+        Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
+        cr.paint()
+
+    def on_press(_w, ev):
+        if ev.button == 3 or ev.type == Gdk.EventType._2BUTTON_PRESS:
+            win.destroy()
+
+    def place(tries=[5]):
+        tries[0] -= 1
+        return not kwin_eval(PIN_JS % (os.getpid(), x, y, w, h)) and tries[0] > 0
+
+    win.connect("draw", on_draw)
+    win.connect("button-press-event", on_press)
+    # al mover y no al pulsar: si no, KWin se quedaría con el segundo clic del doble clic
+    win.connect("motion-notify-event", lambda _w, ev: win.begin_move_drag(
+        1, int(ev.x_root), int(ev.y_root), ev.time))
+    win.connect("key-press-event", lambda _w, ev: ev.keyval == Gdk.KEY_Escape and win.destroy())
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    GLib.timeout_add(60, place)
+    Gtk.main()
 
 
 # ───────────────────────────── interfaz ─────────────────────────────
@@ -698,13 +940,9 @@ class Controls:
         self.cfg.save()
         self.refresh_folder_btn()
 
-    def announce(self, saved, png):
+    def announce(self, saved, png, rect=""):
         if self.cfg.notify:
-            subprocess.Popen(
-                [sys.executable, SELF, "--notify", saved or png,
-                 os.path.dirname(saved) if saved else "", "1" if self.cfg.to_clip else "0"],
-                start_new_session=True, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
+            spawn("--notify", saved or png, os.path.dirname(saved) if saved else "", rect)
 
 
 class Bar(Controls, Gtk.Window):
@@ -922,13 +1160,15 @@ W11_CSS = b"""
     .kaptur label { color: #eee; }
     .kaptur button { color: #eee; background: transparent; background-image: none;
         box-shadow: none; border: none; border-bottom: 3px solid transparent;
-        border-radius: 5px; padding: 8px 10px 5px 10px; }
+        border-radius: 5px; padding: 8px 9px 5px 9px; min-width: 22px; }
     .kaptur button:hover { background: #333333; }
     .kaptur button.sel, .kaptur button.toggle:checked {
         background: #2d2d2d; border-bottom-color: #4cc2ff; }
     .kaptur button:disabled { color: #777; }
     .kaptur entry, .kaptur spinbutton { color: #eee; background: #1a1a1a; }
-    .kaptur separator { background: #3c3c3c; }
+    .kaptur separator { background: #4a4a4a; margin: 9px 6px; min-width: 1px; }
+    .kaptur button.main { background: #0067c0; }
+    .kaptur button.main:hover { background: #1a7fd4; }
 """
 LOUPE_N, LOUPE_CELL = 11, 12  # píxeles ampliados por lado y tamaño de cada uno
 LOUPE_W, LOUPE_H = LOUPE_N * LOUPE_CELL + 8, LOUPE_N * LOUPE_CELL + 52
@@ -1001,21 +1241,52 @@ class Snip(Gtk.Window):
         if bar.mode == "color":  # sin oscurecer, para ver los colores reales
             self.draw_loupe(cr)
         else:
+            if bar.notes:
+                cr.save()
+                self.outline(cr)
+                cr.clip()
+                for note in bar.notes[:-1]:
+                    draw_note(cr, note)
+                last = bar.notes[-1]
+                draw_note(cr, last._replace(text=last.text + "|") if bar.typing else last)
+                cr.restore()
             cr.rectangle(*self.geo)
             if bar.sel:
-                cr.rectangle(*bar.sel)
+                self.outline(cr)
             cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
             cr.set_source_rgba(0, 0, 0, DIM)
             cr.fill()
-            for q in bar.points:
-                cr.line_to(*q)
-            if bar.sel:
-                cr.rectangle(*bar.sel)
+            self.outline(cr)
             cr.set_source_rgb(1, 1, 1)
             cr.set_line_width(2)
             cr.stroke()
+            if bar.sel:
+                self.draw_size(cr)
         cr.restore()
         return False  # GTK dibuja encima la barra
+
+    def outline(self, cr):
+        """Traza el contorno de lo seleccionado."""
+        bar = self.bar
+        if bar.points:
+            cr.new_sub_path()
+            for q in bar.points:
+                cr.line_to(*q)
+            if bar.sel:
+                cr.close_path()
+        elif bar.sel:
+            cr.rectangle(*bar.sel)
+
+    def draw_size(self, cr):
+        x, y, w, h = self.bar.size_rect()
+        cr.rectangle(x, y, w, h)
+        cr.set_source_rgba(0.125, 0.125, 0.125, 0.9)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        cr.select_font_face("sans-serif")
+        cr.set_font_size(12)
+        cr.move_to(x + 8, y + 15)
+        cr.show_text("%d × %d" % self.bar.frozen.pixels(self.bar.frozen.clip(self.bar.sel))[:2])
 
     def draw_loupe(self, cr):
         got = self.bar.cursor and self.bar.frozen.pixel(*self.bar.cursor)
@@ -1066,6 +1337,9 @@ class Snip(Gtk.Window):
                              int(w) + 8, int(h) + 8)
 
 
+ARROWS = {Gdk.KEY_Left: (-1, 0), Gdk.KEY_Right: (1, 0), Gdk.KEY_Up: (0, -1), Gdk.KEY_Down: (0, 1)}
+
+
 class SnipBar(Controls):
     """La barra en Wayland. Vive dentro del Snip del monitor donde está el cursor, así
     nunca queda tapada. Coordenadas lógicas de todo el escritorio."""
@@ -1077,6 +1351,12 @@ class SnipBar(Controls):
         self.points = []  # trazo de la forma libre
         self.cursor = frozen.cursor
         self.closed = False
+        self.delay = 0  # segundos hasta volver a abrir la barra
+        # anotar: panel de herramientas (None si no se está anotando) y lo dibujado
+        self.tools, self.notes, self.typing = None, [], False
+        self.tool, self.color = TOOLS[0][1], NOTE_COLORS[0]
+        self.im = Gtk.IMContextSimple()  # para las tildes
+        self.im.connect("commit", lambda _c, text: self.set_text(self.notes[-1].text + text))
 
         css = Gtk.CssProvider()
         css.load_from_data(W11_CSS)
@@ -1093,18 +1373,27 @@ class SnipBar(Controls):
         self.snips = [Snip(self, m, i == here) for i, m in enumerate(mons)]
         self.host = self.snips[here]
 
-        box = Gtk.Box(spacing=4)
+        box = Gtk.Box(spacing=2)
         box.set_border_width(5)
         self.buttons = {}
         for label, m, ic in WAYLAND_MODES:
+            if m == "text":  # lo anterior captura imágenes; desde aquí, otras herramientas
+                self.line(box)
             self.buttons[m] = self.button(box, Gtk.Button(), ic, label, self.on_mode_click, m)
         self.mark(self.mode)
-        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+        self.button(box, Gtk.Button(), "video", "Grabar una zona (Spectacle)", self.on_record)
+        self.line(box)
+        pencil = Gtk.ToggleButton(active=cfg.annotate)
+        self.button(box, pencil, "edit", "Anotar y ajustar antes de capturar",
+                    lambda b: self.set_opt("annotate", b.get_active()))
+        self.clock = self.button(box, Gtk.ToggleButton(), "clock", "Retardo", self.on_sub)
+        self.line(box)
         self.dest_buttons(box)
-        self.gear = self.button(box, Gtk.ToggleButton(), "settings", "Ajustes", self.on_gear)
+        self.line(box)
+        self.gear = self.button(box, Gtk.ToggleButton(), "settings", "Ajustes", self.on_sub)
         self.button(box, Gtk.Button(), "x", "Cerrar (Esc)", lambda *_: self.close())
         self.panel = self.float(box, 24)
-        self.settings = None  # se construye al abrirlos por primera vez
+        self.subs = {}  # paneles bajo la barra; se construyen al abrirlos por primera vez
         for s in self.snips:
             s.show_all()
         if self.cursor:
@@ -1119,20 +1408,86 @@ class SnipBar(Controls):
         box.pack_start(b, False, False, 0)
         return b
 
-    def float(self, child, margin):
-        """Coloca `child` en un panel centrado arriba, sobre la imagen congelada."""
+    @staticmethod
+    def line(box):
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+
+    def float(self, child, margin, snip=None, bottom=False):
+        """Coloca `child` en un panel centrado arriba (o abajo), sobre la imagen congelada."""
         panel = Gtk.EventBox()
         panel.get_style_context().add_class("kaptur")
         panel.set_halign(Gtk.Align.CENTER)
-        panel.set_valign(Gtk.Align.START)
-        panel.set_margin_top(margin)
+        panel.set_valign(Gtk.Align.END if bottom else Gtk.Align.START)
+        (panel.set_margin_bottom if bottom else panel.set_margin_top)(margin)
         panel.add(child)
         for sig in ("button-press-event", "button-release-event", "motion-notify-event"):
             panel.connect(sig, lambda *_: True)  # que no llegue a la imagen de detrás
         panel.connect("realize", lambda w: w.get_window().set_cursor(
             Gdk.Cursor.new_from_name(w.get_display(), "default")))
-        self.host.layers.add_overlay(panel)
+        (snip or self.host).layers.add_overlay(panel)
+        panel.show_all()
         return panel
+
+    # ── paneles bajo la barra ──
+    def show_sub(self):
+        """Enseña el panel que toque: ajustes, retardo, colores recientes o ninguno."""
+        name = ("settings" if self.gear.get_active() else "delay" if self.clock.get_active()
+                else "colors" if self.mode == "color" and self.cfg.colors else None)
+        if name and name not in self.subs:
+            child = {"settings": self.settings_grid, "delay": self.delay_box,
+                     "colors": self.colors_box}[name]()
+            panel = self.subs[name] = self.float(child, 24 + self.panel.get_allocated_height() + 8)
+            # centrado bajo su botón, sin salirse de la barra: el margen de un lado desplaza la mitad
+            btn = {"settings": self.gear, "delay": self.clock, "colors": self.buttons["color"]}[name]
+            mid = btn.translate_coordinates(self.panel, btn.get_allocated_width() / 2, 0)[0]
+            wide = self.panel.get_allocated_width()
+            room = max(0, wide - panel.get_preferred_width()[1])
+            shift = max(-room, min(room, round(2 * mid - wide)))
+            (panel.set_margin_start if shift > 0 else panel.set_margin_end)(abs(shift))
+        for key, panel in self.subs.items():
+            panel.set_visible(key == name)
+
+    def on_sub(self, btn):
+        if btn.get_active():
+            (self.clock if btn is self.gear else self.gear).set_active(False)
+        self.show_sub()
+        self.host.set_focus(None)
+
+    def close_subs(self):
+        """Cierra ajustes y retardo. Devuelve si había algo abierto."""
+        was = self.gear.get_active() or self.clock.get_active()
+        self.gear.set_active(False)
+        self.clock.set_active(False)
+        return was
+
+    def delay_box(self):
+        box = Gtk.Box(spacing=4)
+        box.set_border_width(5)
+        for n in (3, 5, 10):
+            b = Gtk.Button(label="%d s" % n)
+            b.set_can_focus(False)
+            b.set_tooltip_text("Volver a abrir la barra dentro de %d segundos" % n)
+            b.connect("clicked", self.on_delay, n)
+            box.pack_start(b, False, False, 0)
+        return box
+
+    def on_delay(self, _b, seconds):
+        self.delay = seconds
+        self.close()
+
+    def colors_box(self):
+        box = Gtk.Box(spacing=0)
+        box.set_border_width(5)
+        for c in self.cfg.colors:
+            text = color_text(hex_rgb(c), self.cfg.color)
+            self.button(box, Gtk.Button(), c, "Copiar " + text, lambda _b, c=c: self.take_color(c))
+        return box
+
+    def on_record(self, _b):
+        self.hide()
+        subprocess.Popen(["spectacle", "-R", "r"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.close()
 
     # ── cierre y entrega ──
     def close(self):
@@ -1148,32 +1503,206 @@ class SnipBar(Controls):
         while Gtk.events_pending():
             Gtk.main_iteration()
 
-    def capture(self, rect, points=None):
+    def chosen(self, rect, points=None):
+        """Ya hay zona: leer su texto, anotarla o capturarla."""
+        if self.closed:
+            return
+        if self.mode == "text":
+            self.hide()
+            fd, png = tempfile.mkstemp(".png", dir=CACHE)
+            os.close(fd)
+            self.frozen.crop(rect).savev(png, "png", [], [])
+            spawn("--text", png)
+            self.close()
+        elif self.cfg.annotate:
+            self.edit(rect, points)
+        else:
+            self.capture(rect, points)
+
+    def capture(self, rect, points=None, pin=False):
         if self.closed:
             return
         self.hide()
-        self.announce(*deliver(self.cfg, self.frozen.crop(rect, points)))
+        saved, png = deliver(self.cfg, self.frozen.crop(rect, points, self.notes))
+        where = " ".join(map(str, self.frozen.clip(rect)))
+        self.announce(saved, png, where)
+        if pin:
+            spawn("--pin", png, where)
         self.close()
 
     def capture_full(self):
         rect = self.frozen.bounds()
         if 0 <= self.cfg.monitor < len(self.snips):
             rect = self.snips[self.cfg.monitor].geo
-        self.capture(rect)
+        self.chosen(rect)
+
+    def repeat(self):
+        if self.cfg.last and overlap(self.cfg.last, self.frozen.bounds()):
+            self.select("region")
+            self.chosen(self.cfg.last)
 
     def pick_color(self):
         got = self.cursor and self.frozen.pixel(*self.cursor)
-        if got and not self.closed:
+        if got:
+            self.take_color(color_text(got[3], "hex"))
+
+    def take_color(self, color):
+        if not self.closed:
             self.hide()
-            copy_color(self.cfg, color_text(got[3], self.cfg.color))
+            self.set_opt("colors", ([color] + [c for c in self.cfg.colors if c != color])[:8])
+            copy_color(self.cfg, color_text(hex_rgb(color), self.cfg.color))
             self.close()
 
+    # ── anotar ──
+    def edit(self, rect, points=None):
+        """Deja la selección fija y saca las herramientas de anotar."""
+        self.close_subs()
+        self.panel.hide()
+        self.update(self.frozen.clip(rect), points or ())
+        x, y, w, h = self.sel
+        snip = next((s for s in self.snips
+                     if window_at([s.geo], x + w / 2, y + h / 2)), self.host)
+        box = Gtk.Box(spacing=2)
+        box.set_border_width(5)
+        self.tool_buttons = {
+            key: self.button(box, Gtk.Button(), ic, tip, self.on_tool, "tool", key)
+            for tip, key, ic in TOOLS}
+        self.line(box)
+        self.tool_buttons.update({
+            c: self.button(box, Gtk.Button(), c, "Color", self.on_tool, "color", c)
+            for c in NOTE_COLORS})
+        self.line(box)
+        self.button(box, Gtk.Button(), "undo", "Deshacer (Ctrl+Z)", lambda *_: self.undo())
+        self.line(box)
+        self.button(box, Gtk.Button(), "pin", "Capturar y fijar en pantalla",
+                    lambda *_: self.finish_edit(True))
+        done = self.button(box, Gtk.Button(), "check", "Capturar (Enter)",
+                           lambda *_: self.finish_edit())
+        done.get_style_context().add_class("main")
+        self.button(box, Gtk.Button(), "x", "Volver (Esc)", lambda *_: self.leave_edit())
+        # abajo si arriba taparía la selección y abajo no
+        top, low = y - snip.geo[1] < 90, y + h > snip.geo[1] + snip.geo[3] - 90
+        self.tools = self.float(box, 24, snip, bottom=top and not low)
+        self.on_tool(None, "tool", self.tool)
+
+    def leave_edit(self):
+        self.tools.destroy()
+        self.tools, self.notes, self.typing, self.start = None, [], False, None
+        self.update()
+        self.redraw()
+        self.panel.show()
+
+    def finish_edit(self, pin=False):
+        self.end_text()
+        self.capture(self.sel, self.points or None, pin)
+
+    def on_tool(self, _b, kind, value):
+        self.end_text()
+        setattr(self, kind, value)
+        for key, b in self.tool_buttons.items():
+            ctx = b.get_style_context()
+            (ctx.add_class if key in (self.tool, self.color) else ctx.remove_class)("sel")
+
+    def undo(self):
+        self.typing = False
+        if self.notes and not self.start:
+            self.notes.pop()
+            self.redraw()
+
+    def set_text(self, text):
+        self.notes[-1] = self.notes[-1]._replace(text=text)
+        self.redraw()
+
+    def end_text(self):
+        if self.typing:
+            self.typing = False
+            if not self.notes[-1].text.strip():
+                self.notes.pop()
+            self.redraw()
+
+    def edit_press(self, x, y):
+        self.end_text()
+        self.notes.append(Note(self.tool, self.color, [(x, y)]))
+        if self.tool == "text":
+            self.typing = True
+            self.im.reset()
+            self.redraw()
+        else:
+            self.start = (x, y)
+
+    def edit_motion(self, x, y):
+        note = self.notes[-1]
+        self.damage_note()
+        kept = note.points if note.tool == "pen" else note.points[:1]
+        self.notes[-1] = note._replace(points=kept + [(x, y)])
+        self.damage_note()
+
+    def edit_release(self):
+        self.start = None
+        note = self.notes[-1]
+        x, y, w, h = bbox(note.points)
+        if max(w, h) < 3:  # un clic sin arrastrar no dibuja nada
+            self.notes.pop()
+        elif note.tool == "pixel":
+            x, y, w, h = rect = self.frozen.clip((x, y, w, h))
+            if w > 0 and h > 0:
+                self.notes[-1] = note._replace(points=[(x, y), (x + w, y + h)],
+                                               tile=self.frozen.mosaic(rect))
+            else:
+                self.notes.pop()
+        self.redraw()
+
+    def damage_note(self):
+        x, y, w, h = bbox(self.notes[-1].points)
+        for s in self.snips:
+            s.damage((x - 20, y - 20, w + 40, h + 40))  # 20: grosor y punta de la flecha
+
+    def redraw(self):
+        for s in self.snips:
+            s.queue_draw()
+
+    def nudge(self, dx, dy, resize):
+        """Mueve la selección con las flechas; con Mayús cambia su tamaño."""
+        bx, by, bw, bh = self.frozen.bounds()
+        x, y, w, h = self.sel
+        if resize and not self.points:
+            self.update((x, y, min(max(w + dx, 1), bx + bw - x), min(max(h + dy, 1), by + bh - y)))
+            return
+        nx, ny = min(max(x + dx, bx), bx + bw - w), min(max(y + dy, by), by + bh - h)
+        self.update((nx, ny, w, h), [(px + nx - x, py + ny - y) for px, py in self.points])
+
+    def edit_key(self, ev):
+        key, ctrl = ev.keyval, ev.state & Gdk.ModifierType.CONTROL_MASK
+        enter = key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+        if ctrl:
+            if key in (Gdk.KEY_z, Gdk.KEY_Z):
+                self.undo()
+        elif self.typing:
+            if enter or key == Gdk.KEY_Escape:
+                self.end_text()
+            elif key == Gdk.KEY_BackSpace:
+                self.set_text(self.notes[-1].text[:-1])
+            else:
+                self.im.filter_keypress(ev)
+        elif key == Gdk.KEY_Escape:
+            self.leave_edit()
+        elif enter:
+            self.finish_edit()
+        elif key in ARROWS and not self.start:
+            self.nudge(*ARROWS[key], ev.state & Gdk.ModifierType.SHIFT_MASK)
+
     # ── selección ──
+    def size_rect(self):
+        """Sitio de la etiqueta con el tamaño: encima de la selección o, si no cabe, dentro."""
+        x, y, _w, _h = self.frozen.clip(self.sel)
+        shot = self.frozen.shot_at(x, y)
+        return (x, y - 26 if y - 26 >= (shot.y if shot else y) else y + 4, 104, 22)
+
     def marks(self):
         """Zonas dibujadas ahora mismo, para redibujar solo eso."""
-        out = [self.sel] if self.sel else []
+        out = [self.sel, self.size_rect()] if self.sel else []
         if self.points:
-            out.append(self.bbox())
+            out.append(bbox(self.points))
         if self.mode == "color" and self.cursor:
             out += [loupe_rect(*self.cursor, s.geo) for s in self.snips]
         return out
@@ -1186,32 +1715,33 @@ class SnipBar(Controls):
             for s in self.snips:
                 s.damage(rect)
 
-    def bbox(self):
-        xs, ys = [q[0] for q in self.points], [q[1] for q in self.points]
-        return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
-
     def press(self, button, x, y):
         if button == 3:
-            self.close()
+            (self.leave_edit if self.tools else self.close)()
         elif button != 1:
             return True
-        elif self.gear.get_active():  # el primer clic solo cierra los ajustes
-            self.gear.set_active(False)
+        elif self.tools:
+            self.edit_press(x, y)
+        elif self.close_subs():  # el primer clic solo cierra los ajustes
+            pass
         elif self.mode == "color":
             self.update(cursor=(x, y))
             self.pick_color()
         elif self.mode == "window":
             rect = window_at(self.frozen.windows, x, y)
             if rect:
-                self.capture(rect)
-        elif self.mode in ("region", "free"):
+                self.chosen(rect)
+        elif self.mode in ("region", "free", "text"):
             self.start = (x, y)
             self.panel.hide()
         return True
 
     def motion(self, x, y):
         cur = (x, y)
-        if self.start and self.mode == "region":
+        if self.tools:
+            if self.start:
+                self.edit_motion(x, y)
+        elif self.start and self.mode in ("region", "text"):
             self.update(norm_rect(*self.start, x, y), cursor=cur)
         elif self.start:
             self.update(points=(self.points or [self.start]) + [cur], cursor=cur)
@@ -1229,10 +1759,15 @@ class SnipBar(Controls):
         if button != 1 or not self.start:
             return True
         self.motion(x, y)
+        if self.tools:
+            self.edit_release()
+            return True
         self.start = None
-        rect = self.bbox() if self.points else self.sel
+        rect = bbox(self.points) if self.points else self.sel
         if rect and rect[2] >= 4 and rect[3] >= 4:
-            self.capture(rect, self.points or None)
+            if self.mode == "region":
+                self.set_opt("last", rect)
+            self.chosen(rect, self.points or None)
         else:  # un clic sin arrastrar no captura
             self.update()
             self.panel.show()
@@ -1246,34 +1781,31 @@ class SnipBar(Controls):
             self.cfg.save()
         self.mark(m)
         self.sel, self.points = None, []
-        for s in self.snips:
-            s.queue_draw()
+        self.redraw()
+        self.show_sub()
         if self.cursor:
             self.motion(*self.cursor)
 
     def on_mode_click(self, _b, m):
-        self.gear.set_active(False)
+        self.close_subs()
+        self.select(m)
         if m == "full":
             self.capture_full()
-        else:
-            self.select(m)
-
-    def on_gear(self, btn):
-        if btn.get_active() and not self.settings:
-            grid = self.settings_grid()
-            self.settings = self.float(grid, 24 + self.panel.get_allocated_height() + 8)
-        if self.settings:
-            self.settings.set_visible(btn.get_active())
-        self.host.set_focus(None)
 
     def on_key(self, _w, ev):
+        if self.tools:
+            self.edit_key(ev)
+            return True
         if self.gear.get_active():  # con los ajustes abiertos se puede escribir en ellos
             if ev.keyval == Gdk.KEY_Escape:
                 self.gear.set_active(False)
                 return True
             return False
         if ev.keyval == Gdk.KEY_Escape:
-            self.close()
+            if not self.close_subs():
+                self.close()
+        elif ev.keyval in (Gdk.KEY_r, Gdk.KEY_R) and not self.start:
+            self.repeat()
         elif ev.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             if self.mode == "full":
                 self.capture_full()
@@ -1304,10 +1836,23 @@ class SnipBar(Controls):
 BUS_NAME, BUS_PATH = "net.local.Kaptur", "/net/local/Kaptur"
 
 
-def open_wayland():
-    cfg = Config()
-    SnipBar(cfg, freeze(cfg.pointer))
+def wait(seconds):
+    """Espera sin bloquear el servicio. False si se ha pedido salir antes."""
+    done = []
+    timer = GLib.timeout_add_seconds(seconds, lambda: (done.append(1), Gtk.main_quit())[1])
     Gtk.main()
+    if not done:
+        GLib.source_remove(timer)
+    return bool(done)
+
+
+def open_wayland():
+    while True:
+        cfg = Config()
+        bar = SnipBar(cfg, freeze(cfg.pointer))
+        Gtk.main()
+        if not bar.delay or not wait(bar.delay):
+            return
 
 
 def serve():
@@ -1359,9 +1904,15 @@ def main_wayland():
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--notify":
-        notify_main(sys.argv[2], sys.argv[3], sys.argv[4] == "1")
+        notify_main(*sys.argv[2:5])
         return
     os.makedirs(CACHE, exist_ok=True)
+    if len(sys.argv) > 1 and sys.argv[1] == "--text":
+        text_main(sys.argv[2])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "--pin":
+        pin_main(*sys.argv[2:4])
+        return
     if is_wayland():
         main_wayland()
         return

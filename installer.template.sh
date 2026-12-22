@@ -207,7 +207,8 @@ fi
 if [ "$DEPS" = 1 ] && [ "$KDE" = 1 ]; then
   info "Dependencias"
   missing=()
-  for p in python3-gobject python3-cairo gtk3 gtk-layer-shell wl-clipboard spectacle xdg-user-dirs xdg-utils librsvg2; do
+  for p in python3-gobject python3-cairo gtk3 gtk-layer-shell wl-clipboard spectacle xdg-user-dirs xdg-utils librsvg2 \
+           tesseract tesseract-langpack-spa tesseract-langpack-eng zbar; do
     rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
   done
   if [ "${#missing[@]}" -gt 0 ]; then
