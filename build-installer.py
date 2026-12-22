@@ -6,8 +6,8 @@ Uso: python3 build-installer.py [ruta/a/Kaptur] [version]
 import os, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
-src = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.local/bin/Kaptur")
-version = sys.argv[2] if len(sys.argv) > 2 else "3.1"
+src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "Kaptur")
+version = sys.argv[2] if len(sys.argv) > 2 else "4.0"
 
 tpl = open(os.path.join(here, "installer.template.sh"), encoding="utf-8").read()
 script = open(src, encoding="utf-8").read().rstrip("\n")
