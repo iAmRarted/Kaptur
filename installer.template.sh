@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
 #  Kaptur — instalador
-#  Barra de captura estilo Windows 11 (Super+Shift+S) para Kali Linux / XFCE.
+#  Barra de captura estilo Windows 11 (Super+Shift+S) para Kali Linux / XFCE y Fedora / KDE Wayland.
 #
 #  Uso:   ./install-Kaptur.sh [opciones]
 #    --uninstall     desinstala (restaura el atajo anterior si lo había)
 #    --purge         con --uninstall, borra también configuración y caché
 #    --dry-run       muestra lo que haría sin cambiar nada
-#    --no-deps       no instala paquetes con apt
+#    --no-deps       no instala paquetes (apt / dnf)
 #    --no-shortcut   no registra el atajo Super+Shift+S
 #    --force         sobrescribe un atajo Super+Shift+S ya existente sin preguntar
 #    -y, --yes       responde "sí" a todas las preguntas
@@ -56,12 +56,119 @@ ask()  { # ask "pregunta" -> 0 si sí
 }
 xget() { xfconf-query -c "$CHANNEL" -p "$SHORTCUT_PROP" 2>/dev/null || true; }
 
-[ "$(id -u)" -ne 0 ] || die "No lo ejecutes como root: instala en tu usuario (te pedirá sudo solo para apt)."
+[ "$(id -u)" -ne 0 ] || die "No lo ejecutes como root: instala en tu usuario (te pedirá sudo solo para los paquetes)."
+
+KDE=0
+case "${XDG_CURRENT_DESKTOP:-}" in *KDE*) [ "${XDG_SESSION_TYPE:-}" = "wayland" ] && KDE=1 ;; esac
+DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/net.local.kaptur.desktop"
+
+SERVICE_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/net.local.Kaptur.service"
+AUTOSTART_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/net.local.kaptur.desktop"
+
+# Servicio residente en KDE: evita arrancar Python y GTK en cada captura.
+kde_bus() { gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus -m "org.freedesktop.DBus.$1" "${@:2}" 2>/dev/null; }
+kde_service_stop() {
+  case "$(kde_bus NameHasOwner net.local.Kaptur)" in *true*)
+    gdbus call --session -d net.local.Kaptur -o /net/local/Kaptur -m net.local.Kaptur.Quit >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      case "$(kde_bus NameHasOwner net.local.Kaptur)" in *true*) sleep 0.2 ;; *) break ;; esac
+    done ;;
+  esac
+}
+kde_service_start() {
+  mkdir -p "$(dirname "$SERVICE_FILE")" "$(dirname "$AUTOSTART_FILE")"
+  printf '[D-BUS Service]\nName=net.local.Kaptur\nExec="%s" --service\n' "$TARGET" > "$SERVICE_FILE"
+  printf '[Desktop Entry]\nType=Application\nName=Kaptur\nExec="%s" --service\nIcon=spectacle\nOnlyShowIn=KDE;\n' "$TARGET" > "$AUTOSTART_FILE"
+  kde_service_stop
+  kde_bus ReloadConfig >/dev/null || true
+  kde_bus StartServiceByName net.local.Kaptur 0 >/dev/null
+}
+
+# Atajo global en KDE, vía kglobalaccel (se aplica sin cerrar sesión).
+#   kde_keys take|release <archivo_de_estado> <force 0|1>
+kde_keys() {
+  python3 -I - "$@" <<'PY'
+import os, sys, time
+from gi.repository import Gio, GLib
+
+KEY = 0x10000000 | 0x02000000 | ord("S")  # Meta+Shift+S
+OURS = "net.local.kaptur.desktop"
+SPECTACLE = "org.kde.spectacle.desktop"
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def call(method, sig=None, *args):
+    v = GLib.Variant(sig, args) if sig else None
+    return bus.call_sync("org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel",
+                         method, v, None, 0, -1, None).unpack()
+
+
+def action(comp, name):
+    for a in call("allActionsForComponent", "(as)", [comp, name, "", ""])[0]:
+        if a[0] == comp and a[1] == name:
+            return a
+    return None
+
+
+def keys(a):
+    return [k[0][0] for k in call("shortcutKeys", "(as)", a)[0] if k[0][0]]
+
+
+def set_keys(a, ks):
+    call("setForeignShortcutKeys", "(asa(ai))", a, [([k, 0, 0, 0],) for k in ks])
+
+
+mode, state, force = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+if mode == "take":
+    for _ in range(50):  # kglobalaccel tarda un momento en ver el .desktop nuevo
+        ours = action(OURS, "_launch")
+        if ours:
+            break
+        time.sleep(0.2)
+    if not ours:
+        sys.exit("KDE no ha registrado todavía Kaptur")
+    holders = [h for h in call("globalShortcutsByKey", "((ai)(i))", ([KEY, 0, 0, 0],), (0,))[0]
+               if h[2] != OURS]
+    foreign = [h[3] for h in holders if h[2] != SPECTACLE]
+    if foreign and not force:
+        sys.exit("Meta+Shift+S lo usa %s; repite con --force para reemplazarlo" % ", ".join(foreign))
+    saved = []
+    for h in holders:
+        a = action(h[2], h[0])
+        current = keys(a)
+        saved.append("\t".join([h[2], h[0], " ".join(map(str, current))]))
+        set_keys(a, [k for k in current if k != KEY])
+    if saved and not os.path.exists(state):  # no pisar lo guardado al reinstalar
+        with open(state, "w") as f:
+            f.write("\n".join(saved) + "\n")
+    set_keys(ours, [KEY])
+    if KEY not in keys(ours):
+        sys.exit("no se pudo asignar Meta+Shift+S")
+else:
+    ours = action(OURS, "_launch")
+    if ours:
+        set_keys(ours, [])
+    if os.path.exists(state):
+        with open(state) as f:
+            for line in f.read().splitlines():
+                comp, name, ks = line.split("\t")
+                a = action(comp, name)
+                if a:
+                    set_keys(a, [int(k) for k in ks.split()])
+        os.remove(state)
+PY
+}
 
 # ───────────────────────────── desinstalar ─────────────────────────────
 if [ "$UNINSTALL" = 1 ]; then
   info "Desinstalando $APP"
-  if command -v xfconf-query >/dev/null 2>&1; then
+  if [ "$KDE" = 1 ]; then
+    run kde_keys release "$STATE" 0
+    run kde_service_stop
+    run rm -f "$DESKTOP_FILE" "$SERVICE_FILE" "$AUTOSTART_FILE"
+    run kbuildsycoca6
+    ok "atajo Super+Shift+S devuelto"
+  elif command -v xfconf-query >/dev/null 2>&1; then
     cur="$(xget)"
     if [ "$cur" = "$TARGET" ]; then
       if [ -s "$STATE" ]; then
@@ -85,15 +192,32 @@ fi
 
 # ───────────────────────────── 1. entorno ─────────────────────────────
 info "Comprobando el entorno"
-case "${XDG_CURRENT_DESKTOP:-}" in *XFCE*) ;; *)
-  die "Este instalador es para XFCE (detectado: '${XDG_CURRENT_DESKTOP:-desconocido}'). Ejecútalo desde una sesión XFCE." ;; esac
-[ "${XDG_SESSION_TYPE:-x11}" = "x11" ] || die "Necesita una sesión X11 (detectado: ${XDG_SESSION_TYPE})."
-[ -n "${DISPLAY:-}" ] || warn "DISPLAY vacío: ¿estás en una sesión gráfica?"
 command -v python3 >/dev/null || die "Falta python3."
-ok "XFCE sobre X11, python3 $(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')"
+if [ "$KDE" = 1 ]; then
+  ok "KDE Plasma sobre Wayland"
+else
+  case "${XDG_CURRENT_DESKTOP:-}" in *XFCE*) ;; *)
+    die "Este instalador es para XFCE/X11 o KDE/Wayland (detectado: '${XDG_CURRENT_DESKTOP:-desconocido}', ${XDG_SESSION_TYPE:-?})." ;; esac
+  [ "${XDG_SESSION_TYPE:-x11}" = "x11" ] || die "En XFCE necesita una sesión X11 (detectado: ${XDG_SESSION_TYPE})."
+  [ -n "${DISPLAY:-}" ] || warn "DISPLAY vacío: ¿estás en una sesión gráfica?"
+  ok "XFCE sobre X11"
+fi
 
 # ───────────────────────────── 2. dependencias ─────────────────────────────
-if [ "$DEPS" = 1 ]; then
+if [ "$DEPS" = 1 ] && [ "$KDE" = 1 ]; then
+  info "Dependencias"
+  missing=()
+  for p in python3-gobject python3-cairo gtk3 gtk-layer-shell wl-clipboard spectacle xdg-user-dirs xdg-utils librsvg2; do
+    rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "  Faltan: ${missing[*]}"
+    ask "¿Instalarlos con dnf (sudo)?" || die "Instala los paquetes que faltan o usa --no-deps."
+    run sudo dnf install -y "${missing[@]}"
+  else
+    ok "todos los paquetes presentes"
+  fi
+elif [ "$DEPS" = 1 ]; then
   info "Dependencias"
   PKGS=(xfce4-screenshooter xdotool xclip libnotify-bin python3-gi gir1.2-gtk-3.0
         gir1.2-gdkpixbuf-2.0 librsvg2-common xdg-user-dirs)
@@ -150,8 +274,25 @@ KAPTUR_EOF
 fi
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR no está en tu PATH (el atajo usa la ruta completa, así que funciona igual)";; esac
 
+if [ "$KDE" = 1 ]; then
+  info "Servicio en segundo plano"
+  if run kde_service_start; then ok "en marcha (y al iniciar sesión)"
+  else warn "no ha arrancado; Kaptur funcionará igual, pero tardará más en abrirse"; fi
+fi
+
 # ───────────────────────────── 4. atajo ─────────────────────────────
-if [ "$SHORTCUT" = 1 ]; then
+if [ "$SHORTCUT" = 1 ] && [ "$KDE" = 1 ]; then
+  info "Atajo Super+Shift+S"
+  if [ "$DRY" = 1 ]; then
+    echo "  [dry-run] crearía $DESKTOP_FILE y le daría Meta+Shift+S"
+  else
+    mkdir -p "$(dirname "$DESKTOP_FILE")"
+    printf '[Desktop Entry]\nType=Application\nName=Kaptur\nExec=gdbus call --session -d net.local.Kaptur -o /net/local/Kaptur -m net.local.Kaptur.Open\nIcon=spectacle\nNoDisplay=true\nX-KDE-Shortcuts=Meta+Shift+S\n' > "$DESKTOP_FILE"
+    kbuildsycoca6 >/dev/null 2>&1 || true
+    if kde_keys take "$STATE" "$FORCE"; then ok "Super+Shift+S → $TARGET"
+    else warn "asígnalo a mano en Preferencias del sistema > Teclado > Atajos"; fi
+  fi
+elif [ "$SHORTCUT" = 1 ]; then
   info "Atajo Super+Shift+S"
   if ! command -v xfconf-query >/dev/null 2>&1; then
     warn "xfconf-query no encontrado. Asígnalo a mano: Ajustes > Teclado > Atajos de aplicación > Añadir: $TARGET"
