@@ -19,6 +19,8 @@ cd Kaptur
 ./install-Kaptur.sh
 ```
 
+Downloaded only the script? Run `bash install-Kaptur.sh` (no `chmod +x` needed).
+
 Run it as your normal user: it detects your desktop and only asks for `sudo` if packages are missing. Add `--dry-run` to see what it would do first, or `--help` for all options.
 
 On KDE, the installer moves Super+Shift+S from Spectacle to Kaptur, and Kaptur stays running in the background so it opens almost instantly.
